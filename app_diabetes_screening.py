@@ -12,6 +12,8 @@
 
 import io
 import os
+from datetime import datetime, timezone
+
 import joblib
 import openpyxl
 import pandas as pd
@@ -569,9 +571,7 @@ def batch_find_patient_columns(ws):
 def batch_extract_patient(ws, col, required_features):
     """Pull one patient's column out of the Datentabelle sheet and
     translate it into the model's feature names. Only reads/validates
-    fields in `required_features` — a field a given sex's model
-    doesn't use is never flagged as missing. Returns
-    (features_dict, sex_label, problems)."""
+    fields in `required_features`. Returns (features_dict, sex_label, problems)."""
 
     problems = []
 
@@ -604,6 +604,8 @@ def batch_extract_patient(ws, col, required_features):
             else:
                 problems.append("Age could not be determined (missing birth/survey date).")
                 age = None
+        if isinstance(age, (int, float)) and age <= 0:
+            problems.append("Age must be greater than 0.")
         features["Age"] = age
 
     if "BMI" in required_features:
@@ -611,11 +613,18 @@ def batch_extract_patient(ws, col, required_features):
         if batch_is_missing(bmi) or isinstance(bmi, str):
             weight = cell("weight_kg")
             height_m = cell("height_m")
-            if isinstance(weight, (int, float)) and isinstance(height_m, (int, float)) and height_m > 0:
+            if (
+                isinstance(weight, (int, float))
+                and isinstance(height_m, (int, float))
+                and weight > 0
+                and height_m > 0
+            ):
                 bmi = weight / (height_m ** 2)
             else:
-                problems.append("BMI could not be computed (missing weight/height).")
+                problems.append("BMI could not be computed (missing/invalid weight or height).")
                 bmi = None
+        if isinstance(bmi, (int, float)) and bmi <= 0:
+            problems.append("BMI must be greater than 0.")
         features["BMI"] = bmi
 
     numeric_fields = {
@@ -634,6 +643,9 @@ def batch_extract_patient(ws, col, required_features):
         if batch_is_missing(value) or not isinstance(value, (int, float)):
             problems.append(f"{field_label_no_unit(feat_name)} is missing or non-numeric.")
             features[feat_name] = None
+        elif value <= 0:
+            problems.append(f"{field_label_no_unit(feat_name)} must be greater than 0.")
+            features[feat_name] = float(value)
         else:
             features[feat_name] = float(value)
 
@@ -660,9 +672,36 @@ def batch_extract_patient(ws, col, required_features):
     return features, sex_label, problems
 
 
+def batch_source_values(ws, col):
+    """Return the source values from the uploaded patient column so the
+    export contains an audit trail of what was supplied, not only the prediction."""
+    labels = {
+        "survey_date": "Source - Survey date",
+        "birth_date": "Source - Birth date",
+        "age_calc": "Source - Age (sheet)",
+        "sex": "Source - Sex",
+        "height_m": "Source - Height (m)",
+        "weight_kg": "Source - Weight (kg)",
+        "bmi_calc": "Source - BMI (sheet)",
+        "waist_cm": "Source - Waist circumference (cm)",
+        "bp_medicine": "Source - High blood pressure medicine",
+        "high_blood_sugar": "Source - Previous high blood sugar levels",
+        "leukocytes": "Source - Leukocytes (1/µL)",
+        "mchc": "Source - MCHC (g/dL)",
+        "quick": "Source - QUICK (%)",
+        "aptt": "Source - APTT (sec)",
+        "mean_platelet_volume": "Source - Mean platelet volume (fL)",
+    }
+    return {
+        label: ws.cell(row=BATCH_ROW[row_key], column=col).value
+        for row_key, label in labels.items()
+    }
+
+
 def run_batch(workbook_bytes, threshold):
     """Score every patient column found in the uploaded workbook.
-    Returns a results DataFrame (one row per patient column)."""
+    The returned table contains prediction outputs, exact model inputs,
+    and the corresponding source values from the workbook."""
 
     wb = openpyxl.load_workbook(io.BytesIO(workbook_bytes), data_only=True)
 
@@ -679,37 +718,40 @@ def run_batch(workbook_bytes, threshold):
     results = []
 
     for col, student_id in patient_cols:
-
-        # Sex has to be known first: it decides which model — and
-        # therefore which features — this patient is even checked against.
+        source_values = batch_source_values(ws, col)
         sex_raw = ws.cell(row=BATCH_ROW["sex"], column=col).value
+
+        base_row = {
+            "Student-ID": student_id,
+            "Sex": "?",
+            "Status": "Incomplete",
+            "Probability": None,
+            "Classification": None,
+            "Decision threshold": threshold,
+            "Warnings": "",
+            "Issues": "",
+            **source_values,
+        }
+
         if batch_is_missing(sex_raw):
-            results.append({
-                "Student-ID": student_id, "Sex": "?", "Status": "Incomplete",
-                "Probability": None, "Classification": None,
-                "Issues": "Sex ('Geschlecht') is missing.",
-            })
+            base_row["Issues"] = "Sex ('Geschlecht') is missing."
+            results.append(base_row)
             continue
 
         sex_label = BATCH_SEX_MODEL_MAP.get(str(sex_raw).strip().lower())
         if sex_label is None:
-            results.append({
-                "Student-ID": student_id, "Sex": "?", "Status": "Incomplete",
-                "Probability": None, "Classification": None,
-                "Issues": (
-                    f"Sex value '{sex_raw}' is not 'weiblich'/'männlich' — "
-                    "no matching sex-specific model."
-                ),
-            })
+            base_row["Issues"] = (
+                f"Sex value '{sex_raw}' is not 'weiblich'/'männlich' — "
+                "no matching sex-specific model."
+            )
+            results.append(base_row)
             continue
 
+        base_row["Sex"] = sex_label
         model_path = MODEL_PATHS[sex_label]
         if not os.path.exists(model_path):
-            results.append({
-                "Student-ID": student_id, "Sex": sex_label, "Status": "Incomplete",
-                "Probability": None, "Classification": None,
-                "Issues": f"Model file not found: {model_path}",
-            })
+            base_row["Issues"] = f"Model file not found: {model_path}"
+            results.append(base_row)
             continue
 
         if sex_label not in artifacts:
@@ -719,34 +761,80 @@ def run_batch(workbook_bytes, threshold):
 
         features, _, problems = batch_extract_patient(ws, col, required_features)
 
-        row = {
-            "Student-ID": student_id,
-            "Sex": sex_label,
-            "Status": "OK" if not problems else "Incomplete",
-            "Probability": None,
-            "Classification": None,
-            "Issues": "; ".join(problems),
-        }
+        # Preserve the exact values that are passed to the model.
+        for feat in artifact["feature_names"]:
+            base_row[f"Model input - {feat}"] = features.get(feat)
 
-        if row["Status"] == "OK":
+        warnings = []
+        for feat, value in features.items():
+            stats = artifact["feature_stats"].get(feat, {})
+            if stats.get("type") == "numeric" and isinstance(value, (int, float)):
+                minimum = float(stats["min"])
+                maximum = float(stats["max"])
+                if value < minimum or value > maximum:
+                    warnings.append(
+                        f"{field_label_no_unit(feat)}={value:g} is outside training range "
+                        f"({minimum:.2f}–{maximum:.2f})"
+                    )
+
+        base_row["Warnings"] = "; ".join(warnings)
+        base_row["Issues"] = "; ".join(problems)
+        base_row["Status"] = "OK" if not problems else "Incomplete"
+
+        if base_row["Status"] == "OK":
             X_row = pd.DataFrame([features])[artifact["feature_names"]]
             probability = predict(artifact, X_row)
-            row["Probability"] = round(probability, 4)
-            row["Classification"] = (
+            base_row["Probability"] = round(probability, 6)
+            base_row["Classification"] = (
                 "Pre-diabetes / Diabetes risk"
                 if probability >= threshold else "Normal"
             )
 
-        results.append(row)
+        results.append(base_row)
 
     return pd.DataFrame(results), None
 
 
-def to_excel_bytes(df):
+def to_excel_bytes(df, sheet_name="Validation data"):
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Predictions", index=False)
+        df.to_excel(writer, sheet_name=sheet_name, index=False)
+        ws = writer.book[sheet_name]
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
     return buffer.getvalue()
+
+
+def make_single_patient_record(record_id, sex, artifact, X_row, probability, threshold):
+    """Create one audit-friendly export row containing the exact model inputs
+    and prediction output for a manually entered patient."""
+    classification = (
+        "Pre-diabetes / Diabetes risk" if probability >= threshold else "Normal"
+    )
+    record = {
+        "Record ID": record_id,
+        "Timestamp (UTC)": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "Sex": sex,
+        "Decision threshold": threshold,
+        "Probability": round(float(probability), 6),
+        "Classification": classification,
+    }
+
+    # Keep raw height/weight as entered when BMI is derived from them.
+    if "BMI" in artifact["feature_names"]:
+        weight, _ = parse_locale_number(st.session_state.get(f"{sex}_weight", ""))
+        height, _ = parse_locale_number(st.session_state.get(f"{sex}_height", ""))
+        record["Entered - Weight (kg)"] = weight
+        record["Entered - Height (cm)"] = height
+
+    for feat in artifact["feature_names"]:
+        value = X_row.iloc[0][feat]
+        record[f"Model input - {feat}"] = value
+        labels = FEATURE_INFO.get(feat, {}).get("categorical_labels", {})
+        if labels:
+            record[f"Entered label - {feat}"] = labels.get(value, labels.get(int(value), value))
+
+    return record
 
 
 def render_batch_tab():
@@ -809,8 +897,12 @@ def render_batch_tab():
             st.metric("Above threshold", flagged)
 
     st.write("")
+    summary_columns = [
+        "Student-ID", "Sex", "Status", "Probability", "Classification",
+        "Warnings", "Issues",
+    ]
     st.dataframe(
-        results_df,
+        results_df[[c for c in summary_columns if c in results_df.columns]],
         hide_index=True,
         use_container_width=True,
     )
@@ -819,13 +911,18 @@ def render_batch_tab():
     if incomplete:
         st.caption(
             f"{incomplete} patient column(s) were skipped — see the "
-            "\u201cIssues\u201d column for what's missing or unreadable."
+            "“Issues” column for what's missing or unreadable."
         )
 
+    st.caption(
+        "The downloaded workbook includes the prediction summary, the original "
+        "source values, and the exact values passed to the model."
+    )
+
     st.download_button(
-        "Download results (.xlsx)",
+        "Download validation data + predictions (.xlsx)",
         data=to_excel_bytes(results_df),
-        file_name="predictions.xlsx",
+        file_name="validation_predictions_with_inputs.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
@@ -919,10 +1016,12 @@ def numeric_input(feat, stats, sex, errors):
 
     raw = st.text_input(
         label,
-        value=f"{median:.2f}",
+        value="",
+        placeholder="Enter value",
         help=(
-            f"Observed training range: "
-            f"{minimum:.2f} to {maximum:.2f}"
+            f"Required. Observed training range: "
+            f"{minimum:.2f} to {maximum:.2f}. "
+            f"Training median: {median:.2f}."
         ),
         key=f"{sex}_{feat}",
     )
@@ -936,10 +1035,11 @@ def numeric_input(feat, stats, sex, errors):
         errors.append(f"{label}: {err}")
         return None
 
-    if value < minimum or value > maximum * 1.5:
+    if value < minimum or value > maximum:
         st.warning(
             f"{value:g} is outside the observed training range "
-            f"({minimum:.2f} to {maximum:.2f}). Double-check this value."
+            f"({minimum:.2f} to {maximum:.2f}). Double-check this value. "
+            f"The value will still be used if it is correct."
         )
 
     return value
@@ -961,11 +1061,19 @@ def categorical_input(feat, stats, sex, errors):
         for value in raw_options
     ]
 
+    placeholder = "— Select —"
     choice = st.selectbox(
         field_label(feat),
-        display_options,
+        [placeholder] + display_options,
+        index=0,
         key=f"{sex}_{feat}",
     )
+
+    if choice == placeholder:
+        err = "Please make an explicit selection."
+        st.error(err)
+        errors.append(f"{field_label(feat)}: {err}")
+        return None
 
     return raw_options[
         display_options.index(choice)
@@ -992,7 +1100,8 @@ def bmi_input(feat, stats, sex, errors):
     with c1:
         weight_raw = st.text_input(
             "Weight (kg)",
-            value="75.0",
+            value="",
+            placeholder="Enter weight",
             key=f"{sex}_weight",
         )
         weight_kg, w_err = parse_locale_number(weight_raw)
@@ -1005,7 +1114,8 @@ def bmi_input(feat, stats, sex, errors):
     with c2:
         height_raw = st.text_input(
             "Height (cm)",
-            value="170.0",
+            value="",
+            placeholder="Enter height",
             key=f"{sex}_height",
         )
         height_cm, h_err = parse_locale_number(height_raw)
@@ -1037,10 +1147,11 @@ def bmi_input(feat, stats, sex, errors):
             f"{stats['min']:.1f} to "
             f"{stats['max']:.1f} kg/m\u00b2"
         )
-        if bmi < stats["min"] or bmi > stats["max"] * 1.5:
+        if bmi < stats["min"] or bmi > stats["max"]:
             st.warning(
                 f"Calculated BMI ({bmi:.1f}) is outside the observed "
-                f"training range. Double-check weight and height."
+                f"training range. Double-check weight and height. "
+                f"The BMI will still be used if the measurements are correct."
             )
 
     return bmi
@@ -1284,6 +1395,9 @@ def render_result(
 
 def render_single_patient_tab():
 
+    if "single_validation_records" not in st.session_state:
+        st.session_state["single_validation_records"] = []
+
     # --------------------------------------------------------
     # Sex selection
     # --------------------------------------------------------
@@ -1299,11 +1413,15 @@ def render_single_patient_tab():
     sex = st.segmented_control(
         "Patient sex",
         options=["Female", "Male"],
-        default="Female",
+        default=None,
         selection_mode="single",
         label_visibility="collapsed",
         width="stretch",
     )
+
+    if sex is None:
+        st.info("Select patient sex to load the corresponding validation form.")
+        return
 
     model_path = MODEL_PATHS[sex]
 
@@ -1319,6 +1437,17 @@ def render_single_patient_tab():
 
     artifact = load_artifact(
         model_path
+    )
+
+    record_id = st.text_input(
+        "Validation record ID (optional)",
+        value="",
+        placeholder="e.g. study/patient code — do not enter a patient name",
+        help=(
+            "Optional pseudonymized identifier used to match the downloaded "
+            "prediction record to the validation case."
+        ),
+        key=f"{sex}_record_id",
     )
 
     st.markdown(
@@ -1503,6 +1632,29 @@ def render_single_patient_tab():
             threshold
         )
 
+        auto_id = f"Record {len(st.session_state['single_validation_records']) + 1}"
+        export_record = make_single_patient_record(
+            record_id.strip() or auto_id,
+            sex,
+            artifact,
+            X_row,
+            probability,
+            threshold,
+        )
+        st.session_state["single_validation_records"].append(export_record)
+
+        current_record_df = pd.DataFrame([export_record])
+        safe_record_id = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_"
+            for ch in export_record["Record ID"]
+        ).strip("_") or "record"
+        st.download_button(
+            "Download this patient record (.xlsx)",
+            data=to_excel_bytes(current_record_df),
+            file_name=f"glycemic_validation_{safe_record_id}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
         with st.expander(
             "View input values used for prediction"
         ):
@@ -1538,6 +1690,43 @@ def render_single_patient_tab():
                 hide_index=True,
                 use_container_width=True,
             )
+
+    if st.session_state["single_validation_records"]:
+        st.write("")
+        st.markdown(
+            '<div class="section-heading">Saved validation records in this session</div>',
+            unsafe_allow_html=True,
+        )
+        session_df = pd.DataFrame(st.session_state["single_validation_records"])
+        session_summary = [
+            c for c in [
+                "Record ID", "Sex", "Probability", "Classification",
+                "Decision threshold", "Timestamp (UTC)",
+            ] if c in session_df.columns
+        ]
+        st.dataframe(
+            session_df[session_summary],
+            hide_index=True,
+            use_container_width=True,
+        )
+        st.caption(
+            "These records are kept only in the current Streamlit session. "
+            "Download the Excel file before closing or refreshing the session."
+        )
+        c_download, c_clear = st.columns([3, 1])
+        with c_download:
+            st.download_button(
+                "Download all session records (.xlsx)",
+                data=to_excel_bytes(session_df),
+                file_name="glycemic_validation_session.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+            )
+        with c_clear:
+            if st.button("Clear session records", use_container_width=True):
+                st.session_state["single_validation_records"] = []
+                st.rerun()
 
 
 def main():
