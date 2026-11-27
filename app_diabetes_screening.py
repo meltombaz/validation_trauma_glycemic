@@ -15,6 +15,7 @@ import os
 from datetime import datetime, timezone
 
 import joblib
+import numpy as np
 import openpyxl
 import pandas as pd
 import streamlit as st
@@ -915,6 +916,58 @@ def prediction_outcome(classification, hba1c_pct):
     return "False negative"
 
 
+def _auc_from_ranks(prob, label):
+    """ROC AUC via the rank-sum (Mann-Whitney) formula; ties get the
+    average rank. Returns None if one class is missing."""
+    prob = pd.Series(prob).reset_index(drop=True)
+    label = pd.Series(label).reset_index(drop=True).astype(bool)
+    n_pos = int(label.sum())
+    n_neg = int((~label).sum())
+    if n_pos == 0 or n_neg == 0:
+        return None
+    ranks = prob.rank(method="average")
+    return float((ranks[label].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+
+
+def continuous_performance(df, n_boot=2000, seed=42):
+    """Threshold-independent performance: ROC AUC of the model probability
+    against HbA1c >= 5.7 %, and Spearman correlation of the probability
+    with HbA1c (%) as a continuous value."""
+    sub = df[["Probability", "HbA1c (%)"]].apply(pd.to_numeric, errors="coerce").dropna()
+    n = len(sub)
+    out = {
+        "AUC evaluated patients (n)": n,
+        "AUC (probability vs HbA1c >= 5.7%)": None,
+        "AUC 95% CI (bootstrap)": None,
+        "Spearman rho (probability vs HbA1c %)": None,
+    }
+    if n < 3:
+        return out
+
+    label = sub["HbA1c (%)"].round(2) >= ADA_PREDIABETES_PCT
+    auc = _auc_from_ranks(sub["Probability"], label)
+    if auc is not None:
+        out["AUC (probability vs HbA1c >= 5.7%)"] = round(auc, 3)
+
+        rng = np.random.default_rng(seed)
+        probs = sub["Probability"].to_numpy()
+        labs = label.to_numpy()
+        aucs = []
+        for _ in range(n_boot):
+            idx = rng.integers(0, n, n)
+            a = _auc_from_ranks(probs[idx], labs[idx])
+            if a is not None:
+                aucs.append(a)
+        if len(aucs) > 100:
+            lo, hi = np.percentile(aucs, [2.5, 97.5])
+            out["AUC 95% CI (bootstrap)"] = f"{lo:.3f} - {hi:.3f}"
+
+    rho = sub["Probability"].rank().corr(sub["HbA1c (%)"].rank())
+    if pd.notna(rho):
+        out["Spearman rho (probability vs HbA1c %)"] = round(float(rho), 3)
+    return out
+
+
 def performance_summary(df):
     """Confusion matrix and basic metrics for the rows that have both a
     prediction and an HbA1c reference value."""
@@ -928,7 +981,7 @@ def performance_summary(df):
     def ratio(num, den):
         return round(num / den, 4) if den else None
 
-    return {
+    summary = {
         "Evaluated patients (prediction + HbA1c)": n,
         "True positive": tp,
         "True negative": tn,
@@ -940,6 +993,8 @@ def performance_summary(df):
         "PPV (precision)": ratio(tp, tp + fp),
         "NPV": ratio(tn, tn + fn),
     }
+    summary.update(continuous_performance(df))
+    return summary
 
 
 def to_excel_bytes(df, sheet_name="Validation data", summary=None):
@@ -1066,6 +1121,16 @@ def render_batch_tab():
         m3.metric("Specificity", fmt(summary["Specificity"]))
         m4.metric("False positives", summary["False positive"])
         m5.metric("False negatives", summary["False negative"])
+        a1, a2, a3 = st.columns(3)
+        auc_val = summary["AUC (probability vs HbA1c >= 5.7%)"]
+        rho_val = summary["Spearman rho (probability vs HbA1c %)"]
+        a1.metric("AUC (HbA1c \u2265 5.7%)", "n/a" if auc_val is None else f"{auc_val:.3f}")
+        a2.metric("AUC 95% CI", summary["AUC 95% CI (bootstrap)"] or "n/a")
+        a3.metric("Spearman \u03c1 (prob. vs HbA1c %)", "n/a" if rho_val is None else f"{rho_val:.2f}")
+        st.caption(
+            "AUC and \u03c1 do not depend on the decision threshold. "
+            "CI from 2000 bootstrap resamples; with few patients it will be wide."
+        )
         st.caption(
             f"TP {summary['True positive']} \u00b7 TN {summary['True negative']} \u00b7 "
             f"FP {summary['False positive']} \u00b7 FN {summary['False negative']} "
