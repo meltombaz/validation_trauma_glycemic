@@ -527,6 +527,7 @@ def predict(artifact, X_row):
 # pipeline as the single-patient form above.
 # ============================================================
 
+# Fallback row numbers (used only if a label is not found in column A).
 BATCH_ROW = {
     "survey_date": 3,
     "birth_date": 5,
@@ -538,17 +539,84 @@ BATCH_ROW = {
     "waist_cm": 14,               # Taillenumfang
     "bp_medicine": 18,            # Blutdruckmedikamente jemals verordnet?
     "high_blood_sugar": 19,       # Jemals zu hohe Blutzuckerwerte festgestellt?
-    "leukocytes": 83,             # Leukozyten, 1/µL
-    "mchc": 88,                   # g/dL
-    "quick": 94,                  # %
-    "aptt": 96,                   # sec
-    "mean_platelet_volume": 93,   # mittleres Plättchenvolumen, fL
+    "leukocytes": 80,             # Leukozyten, 1/µL
+    "mchc": 87,                   # g/dL
+    "quick": 100,                 # %
+    "aptt": 102,                  # sec
+    "mean_platelet_volume": 83,   # mittleres Plättchenvolumen, fL
+    "hba1c_mmol": 98,             # HbA1c in mmol/mol (reference value, not a model input)
+    "hba1c_pct": 99,              # HbA1c in % (reference value, not a model input)
+}
+
+# Row labels in column A of the "Datentabelle" sheet. Rows are looked up by
+# label (first row whose text starts with the label, case-insensitive), so
+# the app keeps working when rows are inserted/removed in the template.
+BATCH_LABEL_COL = 1
+BATCH_ROW_LABELS = {
+    "survey_date": "Datum der Befragung",
+    "birth_date": "Geburtsdatum",
+    "age_calc": "Alter",
+    "sex": "Geschlecht",
+    "height_m": "Körpergröße",
+    "weight_kg": "Gewicht",
+    "bmi_calc": "Body Mass Index (BMI)",
+    "waist_cm": "Taillenumfang",
+    "bp_medicine": "Wurden Ihnen jemals Medikamente gegen Bluthochdruck",
+    "high_blood_sugar": "Wurden bei Ihnen jemals zu hohe Blutzuckerwerte",
+    "leukocytes": "Leukozyten",
+    "mchc": "MCHC",
+    "quick": "Quick",
+    "aptt": "aPTT",
+    "mean_platelet_volume": "mittleres Plättchenvolumen",
+    "hba1c_mmol": "HbA1c",
+    "hba1c_pct": "HbA1c",
+}
+
+# Some labels occur twice (HbA1c in mmol/mol and in %). For those, the unit
+# text in column G is used to pick the right row.
+BATCH_UNIT_COL = 7
+BATCH_ROW_UNITS = {
+    "hba1c_mmol": "in mmol/mol",
+    "hba1c_pct": "in %",
 }
 BATCH_STUDENT_ID_ROW = 2
 BATCH_FIRST_PATIENT_COL = 8   # column H — column G holds the 'Hexxx' template label
 BATCH_PLACEHOLDER_VALUES = {None, "", "bitte auswählen", "Hexxx", "keine Angabe notwendig"}
 BATCH_YES_NO_MAP = {"ja": 2, "nein": 0}
 BATCH_SEX_MODEL_MAP = {"weiblich": "Female", "männlich": "Male"}
+
+
+def batch_resolve_rows(ws):
+    """Map each variable to its row by matching the label in column A.
+    Falls back to the hard-coded BATCH_ROW number if a label is not found.
+    Returns (rows, notes) where notes lists any fallbacks used."""
+    labels = {}
+    for r in range(1, ws.max_row + 1):
+        v = ws.cell(row=r, column=BATCH_LABEL_COL).value
+        if isinstance(v, str):
+            unit = ws.cell(row=r, column=BATCH_UNIT_COL).value
+            labels[r] = (
+                v.strip().lower(),
+                unit.strip().lower() if isinstance(unit, str) else "",
+            )
+
+    rows, notes = {}, []
+    for key, wanted in BATCH_ROW_LABELS.items():
+        wanted_l = wanted.strip().lower()
+        unit_l = BATCH_ROW_UNITS.get(key, "").lower()
+        found = next(
+            (
+                r for r, (text, unit) in labels.items()
+                if text.startswith(wanted_l) and (not unit_l or unit == unit_l)
+            ),
+            None,
+        )
+        if found is None:
+            rows[key] = BATCH_ROW[key]
+            notes.append(f"Label '{wanted}' not found; using fixed row {BATCH_ROW[key]}.")
+        else:
+            rows[key] = found
+    return rows, notes
 
 
 def batch_is_missing(value):
@@ -568,7 +636,7 @@ def batch_find_patient_columns(ws):
     return cols
 
 
-def batch_extract_patient(ws, col, required_features):
+def batch_extract_patient(ws, col, required_features, rows):
     """Pull one patient's column out of the Datentabelle sheet and
     translate it into the model's feature names. Only reads/validates
     fields in `required_features`. Returns (features_dict, sex_label, problems)."""
@@ -576,7 +644,7 @@ def batch_extract_patient(ws, col, required_features):
     problems = []
 
     def cell(row_key):
-        return ws.cell(row=BATCH_ROW[row_key], column=col).value
+        return ws.cell(row=rows[row_key], column=col).value
 
     sex_raw = cell("sex")
     if batch_is_missing(sex_raw):
@@ -672,7 +740,7 @@ def batch_extract_patient(ws, col, required_features):
     return features, sex_label, problems
 
 
-def batch_source_values(ws, col):
+def batch_source_values(ws, col, rows):
     """Return the source values from the uploaded patient column so the
     export contains an audit trail of what was supplied, not only the prediction."""
     labels = {
@@ -693,7 +761,7 @@ def batch_source_values(ws, col):
         "mean_platelet_volume": "Source - Mean platelet volume (fL)",
     }
     return {
-        label: ws.cell(row=BATCH_ROW[row_key], column=col).value
+        label: ws.cell(row=rows[row_key], column=col).value
         for row_key, label in labels.items()
     }
 
@@ -709,6 +777,7 @@ def run_batch(workbook_bytes, threshold):
         return None, "No 'Datentabelle' sheet found in the uploaded file."
 
     ws = wb["Datentabelle"]
+    rows, row_notes = batch_resolve_rows(ws)
     patient_cols = batch_find_patient_columns(ws)
 
     if not patient_cols:
@@ -718,8 +787,16 @@ def run_batch(workbook_bytes, threshold):
     results = []
 
     for col, student_id in patient_cols:
-        source_values = batch_source_values(ws, col)
-        sex_raw = ws.cell(row=BATCH_ROW["sex"], column=col).value
+        source_values = batch_source_values(ws, col, rows)
+        sex_raw = ws.cell(row=rows["sex"], column=col).value
+
+        # The sheet's HbA1c (%) cell is a formula (mmol/mol / 10.929 + 2.15),
+        # which shows 2.15 when mmol/mol is empty. Treat that as "no HbA1c".
+        hba1c_mmol = ws.cell(row=rows["hba1c_mmol"], column=col).value
+        hba1c_pct = ws.cell(row=rows["hba1c_pct"], column=col).value
+        if not isinstance(hba1c_mmol, (int, float)):
+            hba1c_mmol = None
+            hba1c_pct = None
 
         base_row = {
             "Student-ID": student_id,
@@ -727,6 +804,8 @@ def run_batch(workbook_bytes, threshold):
             "Status": "Incomplete",
             "Probability": None,
             "Classification": None,
+            "HbA1c (%)": hba1c_pct,
+            "HbA1c (mmol/mol)": hba1c_mmol,
             "Decision threshold": threshold,
             "Warnings": "",
             "Issues": "",
@@ -759,13 +838,13 @@ def run_batch(workbook_bytes, threshold):
         artifact = artifacts[sex_label]
         required_features = set(artifact["feature_names"])
 
-        features, _, problems = batch_extract_patient(ws, col, required_features)
+        features, _, problems = batch_extract_patient(ws, col, required_features, rows)
 
         # Preserve the exact values that are passed to the model.
         for feat in artifact["feature_names"]:
             base_row[f"Model input - {feat}"] = features.get(feat)
 
-        warnings = []
+        warnings = list(row_notes)
         for feat, value in features.items():
             stats = artifact["feature_stats"].get(feat, {})
             if stats.get("type") == "numeric" and isinstance(value, (int, float)):
@@ -899,7 +978,7 @@ def render_batch_tab():
     st.write("")
     summary_columns = [
         "Student-ID", "Sex", "Status", "Probability", "Classification",
-        "Warnings", "Issues",
+        "HbA1c (%)", "HbA1c (mmol/mol)", "Warnings", "Issues",
     ]
     st.dataframe(
         results_df[[c for c in summary_columns if c in results_df.columns]],
