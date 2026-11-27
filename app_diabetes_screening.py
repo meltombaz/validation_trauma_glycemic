@@ -806,6 +806,8 @@ def run_batch(workbook_bytes, threshold):
             "Classification": None,
             "HbA1c (%)": hba1c_pct,
             "HbA1c (mmol/mol)": hba1c_mmol,
+            "HbA1c category (ADA)": ada_category(hba1c_pct),
+            "Prediction vs HbA1c": None,
             "Decision threshold": threshold,
             "Warnings": "",
             "Issues": "",
@@ -868,19 +870,90 @@ def run_batch(workbook_bytes, threshold):
                 "Pre-diabetes / Diabetes risk"
                 if probability >= threshold else "Normal"
             )
+            base_row["Prediction vs HbA1c"] = prediction_outcome(
+                base_row["Classification"], hba1c_pct
+            )
 
         results.append(base_row)
 
     return pd.DataFrame(results), None
 
 
-def to_excel_bytes(df, sheet_name="Validation data"):
+# ADA reference standard (HbA1c): normal < 5.7 %, prediabetes 5.7-6.4 %,
+# diabetes >= 6.5 %. The model predicts the combined class Pre-DM / DM,
+# so the reference positive is HbA1c >= 5.7 %.
+ADA_PREDIABETES_PCT = 5.7
+ADA_DIABETES_PCT = 6.5
+POSITIVE_LABEL = "Pre-diabetes / Diabetes risk"
+
+
+def ada_category(hba1c_pct):
+    if not isinstance(hba1c_pct, (int, float)) or pd.isna(hba1c_pct):
+        return None
+    value = round(float(hba1c_pct), 2)
+    if value >= ADA_DIABETES_PCT:
+        return "Diabetes (>=6.5%)"
+    if value >= ADA_PREDIABETES_PCT:
+        return "Prediabetes (5.7-6.4%)"
+    return "Normal (<5.7%)"
+
+
+def prediction_outcome(classification, hba1c_pct):
+    """TP / TN / FP / FN of the model classification against the ADA
+    HbA1c reference. None if either side is unavailable."""
+    category = ada_category(hba1c_pct)
+    if category is None or classification is None:
+        return None
+    predicted_pos = classification == POSITIVE_LABEL
+    actual_pos = not category.startswith("Normal")
+    if predicted_pos and actual_pos:
+        return "True positive"
+    if not predicted_pos and not actual_pos:
+        return "True negative"
+    if predicted_pos and not actual_pos:
+        return "False positive"
+    return "False negative"
+
+
+def performance_summary(df):
+    """Confusion matrix and basic metrics for the rows that have both a
+    prediction and an HbA1c reference value."""
+    counts = df["Prediction vs HbA1c"].value_counts()
+    tp = int(counts.get("True positive", 0))
+    tn = int(counts.get("True negative", 0))
+    fp = int(counts.get("False positive", 0))
+    fn = int(counts.get("False negative", 0))
+    n = tp + tn + fp + fn
+
+    def ratio(num, den):
+        return round(num / den, 4) if den else None
+
+    return {
+        "Evaluated patients (prediction + HbA1c)": n,
+        "True positive": tp,
+        "True negative": tn,
+        "False positive": fp,
+        "False negative": fn,
+        "Accuracy": ratio(tp + tn, n),
+        "Sensitivity (recall)": ratio(tp, tp + fn),
+        "Specificity": ratio(tn, tn + fp),
+        "PPV (precision)": ratio(tp, tp + fp),
+        "NPV": ratio(tn, tn + fn),
+    }
+
+
+def to_excel_bytes(df, sheet_name="Validation data", summary=None):
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name=sheet_name, index=False)
         ws = writer.book[sheet_name]
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
+        if summary:
+            pd.DataFrame(
+                {"Metric": list(summary.keys()), "Value": list(summary.values())}
+            ).to_excel(writer, sheet_name="Performance vs HbA1c", index=False)
+            writer.book["Performance vs HbA1c"].column_dimensions["A"].width = 42
     return buffer.getvalue()
 
 
@@ -964,6 +1037,8 @@ def render_batch_tab():
     ok_count = int((results_df["Status"] == "OK").sum())
     total = len(results_df)
 
+    summary = performance_summary(results_df)
+
     st.write("")
     c1, c2 = st.columns(2)
     with c1:
@@ -975,10 +1050,34 @@ def render_batch_tab():
             )
             st.metric("Above threshold", flagged)
 
+    if summary["Evaluated patients (prediction + HbA1c)"]:
+        st.write("")
+        st.markdown(
+            '<div class="section-heading">Prediction vs HbA1c (ADA: &ge; 5.7 % = Pre-DM/DM)</div>',
+            unsafe_allow_html=True,
+        )
+        m1, m2, m3, m4, m5 = st.columns(5)
+
+        def fmt(v):
+            return "n/a" if v is None else f"{v:.1%}"
+
+        m1.metric("Accuracy", fmt(summary["Accuracy"]))
+        m2.metric("Sensitivity", fmt(summary["Sensitivity (recall)"]))
+        m3.metric("Specificity", fmt(summary["Specificity"]))
+        m4.metric("False positives", summary["False positive"])
+        m5.metric("False negatives", summary["False negative"])
+        st.caption(
+            f"TP {summary['True positive']} \u00b7 TN {summary['True negative']} \u00b7 "
+            f"FP {summary['False positive']} \u00b7 FN {summary['False negative']} "
+            f"(n = {summary['Evaluated patients (prediction + HbA1c)']}, "
+            "patients with both a prediction and an HbA1c value)."
+        )
+
     st.write("")
     summary_columns = [
         "Student-ID", "Sex", "Status", "Probability", "Classification",
-        "HbA1c (%)", "HbA1c (mmol/mol)", "Warnings", "Issues",
+        "HbA1c (%)", "HbA1c (mmol/mol)", "HbA1c category (ADA)",
+        "Prediction vs HbA1c", "Warnings", "Issues",
     ]
     st.dataframe(
         results_df[[c for c in summary_columns if c in results_df.columns]],
@@ -1000,7 +1099,7 @@ def render_batch_tab():
 
     st.download_button(
         "Download validation data + predictions (.xlsx)",
-        data=to_excel_bytes(results_df),
+        data=to_excel_bytes(results_df, summary=summary),
         file_name="validation_predictions_with_inputs.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
